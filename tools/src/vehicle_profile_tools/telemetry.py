@@ -1096,9 +1096,9 @@ def _validate_and_prepare_value(
         fval = float(val)
         if spec.quantization is not None:
             step = _quantize_step(fval, spec)
-            snapped = _snapped_decimal(step, spec)
-            _check_numeric_range(snapped, spec)
-            fval = float(snapped)
+            quantized = _snapped_decimal(step, spec)
+            _check_numeric_range(quantized, spec)
+            fval = float(quantized)
         elif spec.constraints is not None:
             check_constraints(fval, spec.constraints.as_dict())
         return obs.quality, fval
