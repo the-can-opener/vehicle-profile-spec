@@ -241,7 +241,7 @@ def telemetry():
 @click.option(
     "--downgrade-invalid",
     is_flag=True,
-    help="Encode out-of-range or off-grid samples as INVALID with no value instead of failing.",
+    help="Encode out-of-range samples as INVALID with no value instead of failing.",
 )
 def telemetry_pack(
     input_jsonl,

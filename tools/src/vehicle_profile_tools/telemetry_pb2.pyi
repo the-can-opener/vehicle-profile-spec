@@ -66,12 +66,14 @@ class Frame(_message.Message):
     def __init__(self, dictionary: _Optional[_Union[Dictionary, _Mapping]] = ..., batch: _Optional[_Union[Batch, _Mapping]] = ...) -> None: ...
 
 class Quantization(_message.Message):
-    __slots__ = ("origin", "scale")
+    __slots__ = ("origin", "scale", "exponent")
     ORIGIN_FIELD_NUMBER: _ClassVar[int]
     SCALE_FIELD_NUMBER: _ClassVar[int]
-    origin: float
-    scale: float
-    def __init__(self, origin: _Optional[float] = ..., scale: _Optional[float] = ...) -> None: ...
+    EXPONENT_FIELD_NUMBER: _ClassVar[int]
+    origin: int
+    scale: int
+    exponent: int
+    def __init__(self, origin: _Optional[int] = ..., scale: _Optional[int] = ..., exponent: _Optional[int] = ...) -> None: ...
 
 class Constraints(_message.Message):
     __slots__ = ("min", "max", "step")

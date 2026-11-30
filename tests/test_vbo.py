@@ -31,7 +31,7 @@ def _make_mixed_session() -> tuple[Dictionary, list[Observation]]:
             value_kind=ValueKind.FLOAT,
             source="can0:100",
             acquisition=Acquisition.SIGNAL,
-            quantization=Quantization(0.0, 0.1),
+            quantization=Quantization.from_decimal(0, 0.1),
         ),
         SignalSpec(
             id=next_id + 1,
@@ -40,7 +40,7 @@ def _make_mixed_session() -> tuple[Dictionary, list[Observation]]:
             value_kind=ValueKind.FLOAT,
             source="can0:180",
             acquisition=Acquisition.SIGNAL,
-            quantization=Quantization(0.0, 1.0),
+            quantization=Quantization.from_decimal(0, 1),
         ),
         SignalSpec(
             id=next_id + 2,
@@ -180,7 +180,7 @@ def _make_mixed_session() -> tuple[Dictionary, list[Observation]]:
             name="Vehicle.Acceleration.Longitudinal",
             received_at_ms=t0 + 30,
             observed_at_ms=t0 + 30,
-            value=STANDARD_GRAVITY,  # +1.0 g
+            value=round(STANDARD_GRAVITY, 3),  # +1.0 g on 1e-3 m/s^2 IMU grid
             source="host.imu",
             acquisition=Acquisition.HOST,
             sequence=1,
@@ -189,7 +189,7 @@ def _make_mixed_session() -> tuple[Dictionary, list[Observation]]:
             name="Vehicle.Acceleration.Lateral",
             received_at_ms=t0 + 30,
             observed_at_ms=t0 + 30,
-            value=-0.5 * STANDARD_GRAVITY,  # -0.5 g
+            value=round(-0.5 * STANDARD_GRAVITY, 3),  # -0.5 g on 1e-3 m/s^2 IMU grid
             source="host.imu",
             acquisition=Acquisition.HOST,
             sequence=1,
@@ -198,7 +198,7 @@ def _make_mixed_session() -> tuple[Dictionary, list[Observation]]:
             name="Vehicle.Acceleration.Vertical",
             received_at_ms=t0 + 30,
             observed_at_ms=t0 + 30,
-            value=STANDARD_GRAVITY,  # +1.0 g
+            value=round(STANDARD_GRAVITY, 3),  # +1.0 g on 1e-3 m/s^2 IMU grid
             source="host.imu",
             acquisition=Acquisition.HOST,
             sequence=1,

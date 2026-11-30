@@ -12,23 +12,56 @@ import zlib
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from enum import StrEnum
-from fractions import Fraction
 from pathlib import Path
 from typing import Any, BinaryIO
+
+from google.protobuf.message import DecodeError
 
 from . import telemetry_pb2
 from .catalog import load_catalog, numeric_limits
 from .codec import check_constraints
 
 VTS_MAGIC = b"VTS1"
+FINGERPRINT_VERSION = b"VTD1"
 FLAG_RAW = 0x00
 FLAG_ZLIB = 0x01
 ZIP_MAGIC = b"PK\x03\x04"
 
 _MAX_SINT64 = (1 << 63) - 1
 _MIN_SINT64 = -(1 << 63)
+_MAX_UINT32 = (1 << 32) - 1
+_MIN_QUANT_EXPONENT = -18
+_MAX_QUANT_EXPONENT = 18
+
+
+@dataclass(frozen=True)
+class StreamLimits:
+    """Hard resource bounds enforced on both encode and decode."""
+
+    max_frame_bytes: int = 32 * 1024
+    max_signals: int = 256
+    max_samples_per_series: int = 256
+    max_string_bytes: int = 128
+    allow_compression: bool = False
+
+
+EMBEDDED_LIMITS = StreamLimits(
+    max_frame_bytes=32 * 1024,
+    max_signals=256,
+    max_samples_per_series=256,
+    max_string_bytes=128,
+    allow_compression=False,
+)
+
+FILE_LIMITS = StreamLimits(
+    max_frame_bytes=4 * 1024 * 1024,
+    max_signals=4096,
+    max_samples_per_series=65536,
+    max_string_bytes=1024,
+    allow_compression=True,
+)
 
 
 class TelemetryError(ValueError):
@@ -94,14 +127,83 @@ _QUALITY_TO_PB = {
 _PB_TO_QUALITY = {v: k for k, v in _QUALITY_TO_PB.items()}
 
 
+def _decimal_parts(value: Decimal) -> tuple[int, int]:
+    """Return (coefficient, exponent) with trailing zeros stripped; 0 -> (0, 0)."""
+    norm = value.normalize()
+    if norm == 0:
+        return 0, 0
+    sign, digits, exp = norm.as_tuple()
+    assert isinstance(exp, int)
+    coefficient = 0
+    for digit in digits:
+        coefficient = coefficient * 10 + digit
+    if sign:
+        coefficient = -coefficient
+    return coefficient, exp
+
+
 @dataclass(frozen=True)
 class Quantization:
-    origin: float = 0.0
-    scale: float = 1.0
+    """Fixed-point decimal affine grid: (origin + step * scale) * 10^exponent.
+
+    origin and scale are integers in units of 10^exponent.
+    """
+
+    origin: int = 0
+    scale: int = 1
+    exponent: int = 0
 
     def __post_init__(self) -> None:
-        if not math.isfinite(self.origin) or not math.isfinite(self.scale) or self.scale <= 0:
+        if (
+            type(self.origin) is not int
+            or type(self.scale) is not int
+            or type(self.exponent) is not int
+        ):
+            raise TelemetryError("quantization fields must be integers")
+        if not (_MIN_SINT64 <= self.origin <= _MAX_SINT64):
+            raise TelemetryError("quantization origin out of sint64 range")
+        if not (0 < self.scale <= _MAX_SINT64):
+            raise TelemetryError("quantization scale must be in [1, 2^63-1]")
+        if not (_MIN_QUANT_EXPONENT <= self.exponent <= _MAX_QUANT_EXPONENT):
+            raise TelemetryError(
+                f"quantization exponent must be in [{_MIN_QUANT_EXPONENT}, {_MAX_QUANT_EXPONENT}]"
+            )
+
+    @classmethod
+    def from_decimal(
+        cls,
+        origin: int | float | Decimal | str = 0,
+        scale: int | float | Decimal | str = 1,
+    ) -> Quantization:
+        if type(origin) is bool or type(scale) is bool:
+            raise TelemetryError("quantization origin and scale must be numeric")
+        try:
+            d_origin = origin if isinstance(origin, Decimal) else Decimal(str(origin))
+            d_scale = scale if isinstance(scale, Decimal) else Decimal(str(scale))
+        except InvalidOperation as exc:
+            raise TelemetryError("quantization origin and scale must be valid decimals") from exc
+        if not d_origin.is_finite() or not d_scale.is_finite() or d_scale <= 0:
             raise TelemetryError("quantization scale must be finite and positive")
+
+        origin_coeff, origin_exp = _decimal_parts(d_origin)
+        scale_coeff, scale_exp = _decimal_parts(d_scale)
+        if origin_coeff == 0:
+            exp = scale_exp
+            grid_origin = 0
+            grid_scale = scale_coeff
+        else:
+            exp = min(origin_exp, scale_exp)
+            grid_origin = origin_coeff * (10 ** (origin_exp - exp))
+            grid_scale = scale_coeff * (10 ** (scale_exp - exp))
+        return cls(origin=grid_origin, scale=grid_scale, exponent=exp)
+
+    @property
+    def origin_decimal(self) -> Decimal:
+        return Decimal(self.origin) * (Decimal(10) ** self.exponent)
+
+    @property
+    def scale_decimal(self) -> Decimal:
+        return Decimal(self.scale) * (Decimal(10) ** self.exponent)
 
 
 @dataclass(frozen=True)
@@ -109,6 +211,16 @@ class Constraints:
     min: float | None = None
     max: float | None = None
     step: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.min is not None and not math.isfinite(self.min):
+            raise TelemetryError("constraints min must be finite")
+        if self.max is not None and not math.isfinite(self.max):
+            raise TelemetryError("constraints max must be finite")
+        if self.step is not None and (not math.isfinite(self.step) or self.step <= 0):
+            raise TelemetryError("constraints step must be finite and positive")
+        if self.min is not None and self.max is not None and self.min > self.max:
+            raise TelemetryError("constraints min cannot exceed max")
 
     def as_dict(self) -> dict[str, float]:
         result: dict[str, float] = {}
@@ -262,6 +374,21 @@ def parse_rfc3339_ms(value: str) -> int:
     return round(dt.timestamp() * 1000)
 
 
+def _enc_u32(buf: bytearray, value: int) -> None:
+    buf.extend(struct.pack(">I", value))
+
+
+def _enc_str(buf: bytearray, value: str) -> None:
+    encoded = value.encode("utf-8")
+    buf.extend(struct.pack(">I", len(encoded)))
+    buf.extend(encoded)
+
+
+def _enc_f64(buf: bytearray, value: float) -> None:
+    normalized = 0.0 if value == 0.0 else float(value)
+    buf.extend(struct.pack(">d", normalized))
+
+
 def compute_fingerprint(
     vehicle_id: str,
     signals: Sequence[SignalSpec],
@@ -269,34 +396,53 @@ def compute_fingerprint(
     profile_version: str = "",
     vss_release: str = "6.1",
 ) -> bytes:
-    canonical = {
-        "vehicle_id": vehicle_id,
-        "profile_id": profile_id,
-        "profile_version": profile_version,
-        "vss_release": vss_release,
-        "signals": [
-            {
-                "id": s.id,
-                "name": s.name,
-                "name_kind": s.name_kind.value,
-                "unit": s.unit,
-                "value_kind": s.value_kind.value,
-                "source": s.source,
-                "acquisition": s.acquisition.value,
-                "clock_domain": s.clock_domain,
-                "quantization": (
-                    {"origin": s.quantization.origin, "scale": s.quantization.scale}
-                    if s.quantization
-                    else None
-                ),
-                "constraints": s.constraints.as_dict() if s.constraints else None,
-                "max_age_ms": s.max_age_ms,
-            }
-            for s in sorted(signals, key=lambda item: item.id)
-        ],
-    }
-    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).digest()
+    """Compute SHA-256 over the cross-language VTD1 binary canonical dictionary layout."""
+    buf = bytearray(FINGERPRINT_VERSION)
+    _enc_str(buf, vehicle_id)
+    _enc_str(buf, profile_id)
+    _enc_str(buf, profile_version)
+    _enc_str(buf, vss_release)
+    sorted_signals = sorted(signals, key=lambda item: item.id)
+    _enc_u32(buf, len(sorted_signals))
+    for s in sorted_signals:
+        _enc_u32(buf, s.id)
+        _enc_str(buf, s.name)
+        buf.append(_NAME_KIND_TO_PB[s.name_kind])
+        _enc_str(buf, s.unit)
+        buf.append(_VALUE_KIND_TO_PB[s.value_kind])
+        _enc_str(buf, s.source)
+        buf.append(_ACQUISITION_TO_PB[s.acquisition])
+        _enc_str(buf, s.clock_domain)
+        _enc_u32(buf, s.max_age_ms)
+        if s.quantization is not None:
+            buf.append(1)
+            buf.extend(
+                struct.pack(
+                    ">qqi",
+                    s.quantization.origin,
+                    s.quantization.scale,
+                    s.quantization.exponent,
+                )
+            )
+        else:
+            buf.append(0)
+        if s.constraints is not None:
+            c = s.constraints
+            flags = (
+                (1 if c.min is not None else 0)
+                | (2 if c.max is not None else 0)
+                | (4 if c.step is not None else 0)
+            )
+            buf.append(flags)
+            if c.min is not None:
+                _enc_f64(buf, c.min)
+            if c.max is not None:
+                _enc_f64(buf, c.max)
+            if c.step is not None:
+                _enc_f64(buf, c.step)
+        else:
+            buf.append(0)
+    return hashlib.sha256(buf).digest()
 
 
 def _datatype_to_value_kind(datatype: str) -> ValueKind:
@@ -320,42 +466,42 @@ _HOST_GNSS_SPECS: tuple[
         "Vehicle.CurrentLocation.Latitude",
         ValueKind.FLOAT,
         "degrees",
-        Quantization(0.0, 1e-7),
+        Quantization(0, 1, -7),
         Constraints(min=-90.0, max=90.0),
     ),
     (
         "Vehicle.CurrentLocation.Longitude",
         ValueKind.FLOAT,
         "degrees",
-        Quantization(0.0, 1e-7),
+        Quantization(0, 1, -7),
         Constraints(min=-180.0, max=180.0),
     ),
     (
         "Vehicle.CurrentLocation.Altitude",
         ValueKind.FLOAT,
         "m",
-        Quantization(0.0, 1e-3),
+        Quantization(0, 1, -3),
         None,
     ),
     (
         "Vehicle.CurrentLocation.Heading",
         ValueKind.FLOAT,
         "degrees",
-        Quantization(0.0, 1e-2),
+        Quantization(0, 1, -2),
         Constraints(min=0.0, max=360.0),
     ),
     (
         "Vehicle.CurrentLocation.HorizontalAccuracy",
         ValueKind.FLOAT,
         "m",
-        Quantization(0.0, 1e-3),
+        Quantization(0, 1, -3),
         Constraints(min=0.0),
     ),
     (
         "Vehicle.CurrentLocation.VerticalAccuracy",
         ValueKind.FLOAT,
         "m",
-        Quantization(0.0, 1e-3),
+        Quantization(0, 1, -3),
         Constraints(min=0.0),
     ),
     (
@@ -372,63 +518,63 @@ _HOST_IMU_SPECS: tuple[tuple[str, ValueKind, str, Quantization | None, Constrain
         "Vehicle.Acceleration.Longitudinal",
         ValueKind.FLOAT,
         "m/s^2",
-        Quantization(0.0, 1e-3),
+        Quantization(0, 1, -3),
         None,
     ),
     (
         "Vehicle.Acceleration.Lateral",
         ValueKind.FLOAT,
         "m/s^2",
-        Quantization(0.0, 1e-3),
+        Quantization(0, 1, -3),
         None,
     ),
     (
         "Vehicle.Acceleration.Vertical",
         ValueKind.FLOAT,
         "m/s^2",
-        Quantization(0.0, 1e-3),
+        Quantization(0, 1, -3),
         None,
     ),
     (
         "Vehicle.AngularVelocity.Roll",
         ValueKind.FLOAT,
         "degrees/s",
-        Quantization(0.0, 1e-2),
+        Quantization(0, 1, -2),
         None,
     ),
     (
         "Vehicle.AngularVelocity.Pitch",
         ValueKind.FLOAT,
         "degrees/s",
-        Quantization(0.0, 1e-2),
+        Quantization(0, 1, -2),
         None,
     ),
     (
         "Vehicle.AngularVelocity.Yaw",
         ValueKind.FLOAT,
         "degrees/s",
-        Quantization(0.0, 1e-2),
+        Quantization(0, 1, -2),
         None,
     ),
     (
         "Vehicle.Orientation.Roll",
         ValueKind.FLOAT,
         "degrees",
-        Quantization(0.0, 1e-2),
+        Quantization(0, 1, -2),
         None,
     ),
     (
         "Vehicle.Orientation.Pitch",
         ValueKind.FLOAT,
         "degrees",
-        Quantization(0.0, 1e-2),
+        Quantization(0, 1, -2),
         None,
     ),
     (
         "Vehicle.Orientation.Yaw",
         ValueKind.FLOAT,
         "degrees",
-        Quantization(0.0, 1e-2),
+        Quantization(0, 1, -2),
         None,
     ),
 )
@@ -436,7 +582,7 @@ _HOST_IMU_SPECS: tuple[tuple[str, ValueKind, str, Quantization | None, Constrain
 _HOST_DEFAULT_QUANTIZATION: dict[str, Quantization] = {
     name: quant for name, _, _, quant, _ in (*_HOST_GNSS_SPECS, *_HOST_IMU_SPECS) if quant
 }
-_HOST_DEFAULT_QUANTIZATION["Vehicle.Speed"] = Quantization(0.0, 1e-2)
+_HOST_DEFAULT_QUANTIZATION["Vehicle.Speed"] = Quantization(0, 1, -2)
 
 
 def host_gnss_signals(
@@ -475,7 +621,7 @@ def host_gnss_signals(
                 source=source,
                 acquisition=Acquisition.HOST,
                 clock_domain=clock_domain,
-                quantization=Quantization(0.0, 1e-2),
+                quantization=Quantization(0, 1, -2),
                 constraints=Constraints(min=0.0),
             )
         )
@@ -577,7 +723,7 @@ def build_dictionary(
                     else None
                 )
                 quant = (
-                    Quantization(origin=float(merged_min or 0.0), scale=float(step))
+                    Quantization.from_decimal(merged_min or 0, step)
                     if step is not None
                     else None
                 )
@@ -759,7 +905,35 @@ def _infer_value_kind(value: Any) -> ValueKind:
     return ValueKind.FLOAT
 
 
-def dictionary_to_pb(dictionary: Dictionary) -> telemetry_pb2.Dictionary:
+def _check_str_limit(label: str, value: str, limits: StreamLimits) -> None:
+    if len(value.encode("utf-8")) > limits.max_string_bytes:
+        raise TelemetryError(
+            f"{label} exceeds max string length ({limits.max_string_bytes} bytes)"
+        )
+
+
+def _validate_dictionary_limits(dictionary: Dictionary, limits: StreamLimits) -> None:
+    if len(dictionary.signals) > limits.max_signals:
+        raise TelemetryError(
+            f"dictionary signal count {len(dictionary.signals)} exceeds limit {limits.max_signals}"
+        )
+    _check_str_limit("vehicle_id", dictionary.vehicle_id, limits)
+    _check_str_limit("profile_id", dictionary.profile_id, limits)
+    _check_str_limit("profile_version", dictionary.profile_version, limits)
+    _check_str_limit("vss_release", dictionary.vss_release, limits)
+    for spec in dictionary.signals:
+        _check_str_limit(f"signal[{spec.id}].name", spec.name, limits)
+        _check_str_limit(f"signal[{spec.id}].unit", spec.unit, limits)
+        _check_str_limit(f"signal[{spec.id}].source", spec.source, limits)
+        _check_str_limit(f"signal[{spec.id}].clock_domain", spec.clock_domain, limits)
+
+
+def dictionary_to_pb(
+    dictionary: Dictionary,
+    *,
+    limits: StreamLimits = FILE_LIMITS,
+) -> telemetry_pb2.Dictionary:
+    _validate_dictionary_limits(dictionary, limits)
     pb = telemetry_pb2.Dictionary(
         fingerprint=dictionary.fingerprint,
         vehicle_id=dictionary.vehicle_id,
@@ -782,6 +956,7 @@ def dictionary_to_pb(dictionary: Dictionary) -> telemetry_pb2.Dictionary:
         if spec.quantization is not None:
             sig_pb.quantization.origin = spec.quantization.origin
             sig_pb.quantization.scale = spec.quantization.scale
+            sig_pb.quantization.exponent = spec.quantization.exponent
         if spec.constraints is not None:
             if spec.constraints.min is not None:
                 sig_pb.constraints.min = spec.constraints.min
@@ -792,12 +967,33 @@ def dictionary_to_pb(dictionary: Dictionary) -> telemetry_pb2.Dictionary:
     return pb
 
 
-def dictionary_from_pb(pb: telemetry_pb2.Dictionary) -> Dictionary:
+def dictionary_from_pb(
+    pb: telemetry_pb2.Dictionary,
+    *,
+    limits: StreamLimits = FILE_LIMITS,
+) -> Dictionary:
+    if len(pb.signals) > limits.max_signals:
+        raise TelemetryError(
+            f"dictionary signal count {len(pb.signals)} exceeds limit {limits.max_signals}"
+        )
     signals: list[SignalSpec] = []
     for sig_pb in pb.signals:
+        name_kind = _PB_TO_NAME_KIND.get(sig_pb.name_kind)
+        if name_kind is None:
+            raise TelemetryError(f"unsupported NameKind enum value: {sig_pb.name_kind}")
+        value_kind = _PB_TO_VALUE_KIND.get(sig_pb.value_kind)
+        if value_kind is None:
+            raise TelemetryError(f"unsupported ValueKind enum value: {sig_pb.value_kind}")
+        acquisition = _PB_TO_ACQUISITION.get(sig_pb.acquisition)
+        if acquisition is None:
+            raise TelemetryError(f"unsupported Acquisition enum value: {sig_pb.acquisition}")
         quant: Quantization | None = None
         if sig_pb.HasField("quantization"):
-            quant = Quantization(origin=sig_pb.quantization.origin, scale=sig_pb.quantization.scale)
+            quant = Quantization(
+                origin=int(sig_pb.quantization.origin),
+                scale=int(sig_pb.quantization.scale),
+                exponent=int(sig_pb.quantization.exponent),
+            )
         constraints: Constraints | None = None
         if sig_pb.HasField("constraints"):
             c_pb = sig_pb.constraints
@@ -810,18 +1006,18 @@ def dictionary_from_pb(pb: telemetry_pb2.Dictionary) -> Dictionary:
             SignalSpec(
                 id=sig_pb.id,
                 name=sig_pb.name,
-                name_kind=_PB_TO_NAME_KIND[sig_pb.name_kind],
+                name_kind=name_kind,
                 unit=sig_pb.unit,
-                value_kind=_PB_TO_VALUE_KIND[sig_pb.value_kind],
+                value_kind=value_kind,
                 source=sig_pb.source,
-                acquisition=_PB_TO_ACQUISITION[sig_pb.acquisition],
+                acquisition=acquisition,
                 clock_domain=sig_pb.clock_domain,
                 quantization=quant,
                 constraints=constraints,
                 max_age_ms=sig_pb.max_age_ms,
             )
         )
-    return Dictionary(
+    dictionary = Dictionary(
         vehicle_id=pb.vehicle_id,
         signals=tuple(signals),
         profile_id=pb.profile_id,
@@ -829,6 +1025,8 @@ def dictionary_from_pb(pb: telemetry_pb2.Dictionary) -> Dictionary:
         vss_release=pb.vss_release or "6.1",
         fingerprint=bytes(pb.fingerprint),
     )
+    _validate_dictionary_limits(dictionary, limits)
+    return dictionary
 
 
 def _pack_bitset(bits: Sequence[bool]) -> bytes:
@@ -840,6 +1038,14 @@ def _pack_bitset(bits: Sequence[bool]) -> bytes:
 
 
 def _unpack_bitset(data: bytes, count: int) -> list[bool]:
+    expected_bytes = (count + 7) // 8
+    if len(data) != expected_bytes:
+        raise TelemetryError(
+            f"bitset length mismatch: expected {expected_bytes} bytes for {count} samples, got {len(data)}"
+        )
+    rem = count & 7
+    if rem and data and (data[-1] & ~((1 << rem) - 1)):
+        raise TelemetryError("bitset has non-zero trailing padding bits")
     return [bool((data[idx >> 3] >> (idx & 7)) & 1) for idx in range(count)]
 
 
@@ -848,6 +1054,7 @@ def _validate_and_prepare_value(
     spec: SignalSpec,
     *,
     downgrade_invalid: bool,
+    limits: StreamLimits = FILE_LIMITS,
 ) -> tuple[Quality, bool | int | float | str | None]:
     if obs.quality in (Quality.INVALID, Quality.UNAVAILABLE):
         return obs.quality, None
@@ -868,6 +1075,7 @@ def _validate_and_prepare_value(
         if spec.value_kind == ValueKind.STRING:
             if not isinstance(val, str):
                 raise TelemetryError(f"{spec.name}: expected string, got {type(val).__name__}")
+            _check_str_limit(f"{spec.name} value", val, limits)
             return obs.quality, val
         if type(val) is bool or not isinstance(val, (int, float)):
             raise TelemetryError(f"{spec.name}: expected numeric value, got {type(val).__name__}")
@@ -879,38 +1087,77 @@ def _validate_and_prepare_value(
             ival = int(val)
             if spec.value_kind == ValueKind.UINT and ival < 0:
                 raise TelemetryError(f"{spec.name}: unsigned integer cannot be negative")
-            if spec.constraints is not None:
+            if spec.quantization is not None:
+                snapped = _dequantize_step(_quantize_step(ival, spec), spec)
+                if type(snapped) is not int:
+                    raise TelemetryError(f"{spec.name}: quantized integer value must be integral")
+                ival = snapped
+                _check_numeric_range(ival, spec)
+            elif spec.constraints is not None:
                 check_constraints(ival, spec.constraints.as_dict())
             return obs.quality, ival
         # FLOAT
-        if spec.constraints is not None:
-            check_constraints(val, spec.constraints.as_dict())
-        return obs.quality, float(val)
+        fval = float(val)
+        if spec.quantization is not None:
+            step = _quantize_step(fval, spec)
+            snapped = _snapped_decimal(step, spec)
+            _check_numeric_range(snapped, spec)
+            fval = float(snapped)
+        elif spec.constraints is not None:
+            check_constraints(fval, spec.constraints.as_dict())
+        return obs.quality, fval
     except ValueError as exc:
         if downgrade_invalid:
             return Quality.INVALID, None
+        if isinstance(exc, TelemetryError):
+            raise
         raise TelemetryError(f"{spec.name}: {exc}") from exc
 
 
-def _quantize_step(value: int | float, spec: SignalSpec) -> int:
+def _check_numeric_range(value: int | float | Decimal, spec: SignalSpec) -> None:
+    """Reject a value outside min/max. Step alignment is handled by quantization snap."""
+    constraints = spec.constraints
+    if constraints is None:
+        return
+    bounds: dict[str, float] = {}
+    if constraints.min is not None:
+        bounds["min"] = constraints.min
+    if constraints.max is not None:
+        bounds["max"] = constraints.max
+    if bounds:
+        check_constraints(value, bounds)
+
+
+def _quantize_step(value: int | float | Decimal, spec: SignalSpec) -> int:
+    """Return the nearest quantization step, rounding ties half away from zero."""
     if spec.quantization is None:
-        return int(value)
-    origin = Fraction(Decimal(str(spec.quantization.origin)))
-    scale = Fraction(Decimal(str(spec.quantization.scale)))
-    ratio = (Fraction(Decimal(str(value))) - origin) / scale
-    if spec.constraints is not None and spec.constraints.step is not None:
-        if ratio.denominator != 1:
-            raise TelemetryError(f"{spec.name}: value {value} is off quantization grid")
-        return int(ratio)
-    return round(float(ratio))
+        step = int(value)
+        if not (_MIN_SINT64 <= step <= _MAX_SINT64):
+            raise TelemetryError(f"{spec.name}: integer value {step} out of sint64 range")
+        return step
+    q = spec.quantization
+    dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    if not dec.is_finite():
+        raise TelemetryError(f"{spec.name}: value must be finite")
+    scaled = dec * (Decimal(10) ** (-q.exponent))
+    quotient = (scaled - Decimal(q.origin)) / Decimal(q.scale)
+    step = int(quotient.to_integral_value(rounding=ROUND_HALF_UP))
+    if not (_MIN_SINT64 <= step <= _MAX_SINT64):
+        raise TelemetryError(f"{spec.name}: quantized step {step} out of sint64 range")
+    return step
+
+
+def _snapped_decimal(step: int, spec: SignalSpec) -> Decimal:
+    q = spec.quantization
+    if q is None:
+        return Decimal(step)
+    return Decimal(q.origin + step * q.scale) * (Decimal(10) ** q.exponent)
 
 
 def _dequantize_step(step: int, spec: SignalSpec) -> int | float:
     if spec.quantization is None:
         return int(step)
-    dec = Decimal(str(spec.quantization.origin)) + Decimal(step) * Decimal(
-        str(spec.quantization.scale)
-    )
+    dec = _snapped_decimal(step, spec)
     if spec.value_kind in (ValueKind.INT, ValueKind.UINT) and dec == dec.to_integral_value():
         return int(dec)
     return float(dec)
@@ -931,10 +1178,31 @@ def _canonical_eq_key(
     return (quality, value)
 
 
+def _check_sint64(value: int, label: str) -> int:
+    if not (_MIN_SINT64 <= value <= _MAX_SINT64):
+        raise TelemetryError(f"{label} out of sint64 range")
+    return value
+
+
+def _validate_run_lengths(run_lengths: Sequence[int], expected: int, label: str) -> None:
+    total = 0
+    for count in run_lengths:
+        c = int(count)
+        if c <= 0:
+            raise TelemetryError(f"{label} run length must be positive")
+        total += c
+        if total > expected:
+            raise TelemetryError(f"{label} RLE length mismatch")
+    if total != expected:
+        raise TelemetryError(f"{label} RLE length mismatch")
+
+
 def _encode_quantized_deltas(steps: Sequence[int]) -> telemetry_pb2.QuantizedDeltas:
-    raw_pb = telemetry_pb2.QuantizedDeltas(first_step=steps[0])
+    raw_pb = telemetry_pb2.QuantizedDeltas(first_step=_check_sint64(steps[0], "first_step"))
     if len(steps) > 1:
-        raw_pb.step_deltas.extend(steps[i] - steps[i - 1] for i in range(1, len(steps)))
+        raw_pb.step_deltas.extend(
+            _check_sint64(steps[i] - steps[i - 1], "step_delta") for i in range(1, len(steps))
+        )
 
     run_vals: list[int] = [steps[0]]
     run_lens: list[int] = [1]
@@ -948,9 +1216,12 @@ def _encode_quantized_deltas(steps: Sequence[int]) -> telemetry_pb2.QuantizedDel
     if len(run_vals) == len(steps):
         return raw_pb
 
-    rle_pb = telemetry_pb2.QuantizedDeltas(first_step=run_vals[0])
+    rle_pb = telemetry_pb2.QuantizedDeltas(first_step=_check_sint64(run_vals[0], "first_step"))
     if len(run_vals) > 1:
-        rle_pb.step_deltas.extend(run_vals[i] - run_vals[i - 1] for i in range(1, len(run_vals)))
+        rle_pb.step_deltas.extend(
+            _check_sint64(run_vals[i] - run_vals[i - 1], "step_delta")
+            for i in range(1, len(run_vals))
+        )
     rle_pb.run_lengths.extend(run_lens)
     return rle_pb if rle_pb.ByteSize() < raw_pb.ByteSize() else raw_pb
 
@@ -960,18 +1231,19 @@ def _decode_quantized_deltas(pb: telemetry_pb2.QuantizedDeltas, expected: int) -
         return []
     values = [int(pb.first_step)]
     for delta in pb.step_deltas:
-        values.append(values[-1] + int(delta))
+        nxt = values[-1] + int(delta)
+        _check_sint64(nxt, "quantized step")
+        values.append(nxt)
     if not pb.run_lengths:
         if len(values) != expected:
             raise TelemetryError("quantized delta count mismatch")
         return values
     if len(pb.run_lengths) != len(values):
         raise TelemetryError("quantized run_lengths count mismatch")
+    _validate_run_lengths(pb.run_lengths, expected, "quantized")
     expanded: list[int] = []
     for val, count in zip(values, pb.run_lengths, strict=True):
         expanded.extend([val] * int(count))
-    if len(expanded) != expected:
-        raise TelemetryError("quantized RLE length mismatch")
     return expanded
 
 
@@ -992,17 +1264,19 @@ def _encode_raw_doubles(values: Sequence[float]) -> telemetry_pb2.RawDoubles:
 
 
 def _decode_raw_doubles(pb: telemetry_pb2.RawDoubles, expected: int) -> list[float]:
+    for val in pb.values:
+        if not math.isfinite(float(val)):
+            raise TelemetryError("raw double value must be finite")
     if not pb.run_lengths:
         if len(pb.values) != expected:
             raise TelemetryError("raw double count mismatch")
-        return list(pb.values)
+        return [float(v) for v in pb.values]
     if len(pb.run_lengths) != len(pb.values):
         raise TelemetryError("raw double run_lengths mismatch")
+    _validate_run_lengths(pb.run_lengths, expected, "raw double")
     expanded: list[float] = []
     for val, count in zip(pb.values, pb.run_lengths, strict=True):
         expanded.extend([float(val)] * int(count))
-    if len(expanded) != expected:
-        raise TelemetryError("raw double RLE length mismatch")
     return expanded
 
 
@@ -1021,13 +1295,12 @@ def _encode_bool_runs(values: Sequence[bool]) -> telemetry_pb2.BoolRuns:
 
 
 def _decode_bool_runs(pb: telemetry_pb2.BoolRuns, expected: int) -> list[bool]:
+    _validate_run_lengths(pb.run_lengths, expected, "bool")
     expanded: list[bool] = []
     current = bool(pb.initial_value)
     for count in pb.run_lengths:
         expanded.extend([current] * int(count))
         current = not current
-    if len(expanded) != expected:
-        raise TelemetryError("bool run length mismatch")
     return expanded
 
 
@@ -1045,18 +1318,24 @@ def _encode_string_runs(values: Sequence[str]) -> telemetry_pb2.StringRuns:
     return telemetry_pb2.StringRuns(values=run_vals, run_lengths=run_lens)
 
 
-def _decode_string_runs(pb: telemetry_pb2.StringRuns, expected: int) -> list[str]:
+def _decode_string_runs(
+    pb: telemetry_pb2.StringRuns,
+    expected: int,
+    *,
+    limits: StreamLimits = FILE_LIMITS,
+) -> list[str]:
+    for val in pb.values:
+        _check_str_limit("string value", str(val), limits)
     if not pb.run_lengths:
         if len(pb.values) != expected:
             raise TelemetryError("string count mismatch")
-        return list(pb.values)
+        return [str(v) for v in pb.values]
     if len(pb.run_lengths) != len(pb.values):
         raise TelemetryError("string run_lengths mismatch")
+    _validate_run_lengths(pb.run_lengths, expected, "string")
     expanded: list[str] = []
     for val, count in zip(pb.values, pb.run_lengths, strict=True):
         expanded.extend([str(val)] * int(count))
-    if len(expanded) != expected:
-        raise TelemetryError("string RLE length mismatch")
     return expanded
 
 
@@ -1066,8 +1345,10 @@ def encode_batch(
     *,
     downgrade_invalid: bool = False,
     emit_on_change: bool = False,
+    limits: StreamLimits = FILE_LIMITS,
 ) -> telemetry_pb2.Batch:
     """Encode observations into a columnar compressed protobuf Batch."""
+    _validate_dictionary_limits(dictionary, limits)
     if not observations:
         return telemetry_pb2.Batch(
             dictionary_fingerprint=dictionary.fingerprint,
@@ -1077,7 +1358,12 @@ def encode_batch(
     grouped: dict[int, list[tuple[Observation, Quality, bool | int | float | str | None]]] = {}
     for obs in observations:
         spec = dictionary.resolve_signal(obs.name, obs.source)
-        quality, value = _validate_and_prepare_value(obs, spec, downgrade_invalid=downgrade_invalid)
+        quality, value = _validate_and_prepare_value(
+            obs,
+            spec,
+            downgrade_invalid=downgrade_invalid,
+            limits=limits,
+        )
         grouped.setdefault(spec.id, []).append((obs, quality, value))
 
     if emit_on_change:
@@ -1115,8 +1401,17 @@ def encode_batch(
         spec = dictionary.by_id(signal_id)
         entries = grouped[signal_id]
         count = len(entries)
+        if count > limits.max_samples_per_series:
+            raise TelemetryError(
+                f"{spec.name}: sample count {count} exceeds limit {limits.max_samples_per_series}"
+            )
         ts = [obs.received_at_ms for obs, _, _ in entries]
+        for idx in range(1, count):
+            if ts[idx] < ts[idx - 1]:
+                raise TelemetryError(f"{spec.name}: receipt timestamps must be non-decreasing")
         seqs = [obs.sequence for obs, _, _ in entries]
+        if any(s < 0 for s in seqs):
+            raise TelemetryError(f"{spec.name}: sequence numbers must be non-negative")
         qualities = [q for _, q, _ in entries]
 
         series = batch.series.add(
@@ -1148,9 +1443,11 @@ def encode_batch(
         # Sequence deltas only when non-contiguous.
         if count >= 2:
             deltas = [seqs[i] - seqs[i - 1] for i in range(1, count)]
+            if any(d < 0 for d in deltas):
+                raise TelemetryError(f"{spec.name}: sequence numbers must be non-decreasing")
+            if any(d > _MAX_UINT32 for d in deltas):
+                raise TelemetryError(f"{spec.name}: sequence delta exceeds uint32 range")
             if any(d != 1 for d in deltas):
-                if any(d < 0 for d in deltas):
-                    raise TelemetryError(f"{spec.name}: sequence numbers must be non-decreasing")
                 series.sequence_deltas.extend(deltas)
 
         # Quality encoding.
@@ -1185,10 +1482,7 @@ def encode_batch(
             series.string_runs.CopyFrom(_encode_string_runs([str(v) for v in values]))
         elif spec.value_kind in (ValueKind.INT, ValueKind.UINT):
             steps = [_quantize_step(int(v), spec) for v in values]
-            if all(_MIN_SINT64 <= s <= _MAX_SINT64 for s in steps):
-                series.quantized.CopyFrom(_encode_quantized_deltas(steps))
-            else:
-                series.raw_doubles.CopyFrom(_encode_raw_doubles([float(v) for v in values]))
+            series.quantized.CopyFrom(_encode_quantized_deltas(steps))
         elif spec.quantization is not None:
             steps = [_quantize_step(float(v), spec) for v in values]
             series.quantized.CopyFrom(_encode_quantized_deltas(steps))
@@ -1198,27 +1492,87 @@ def encode_batch(
     return batch
 
 
-def decode_batch(dictionary: Dictionary, batch: telemetry_pb2.Batch) -> list[Observation]:
-    """Decode a protobuf Batch into Observation objects, verifying dictionary fingerprint."""
+def _validate_decoded_value(
+    quality: Quality,
+    val: bool | int | float | str | None,
+    spec: SignalSpec,
+) -> None:
+    if quality in (Quality.INVALID, Quality.UNAVAILABLE):
+        if val is not None:
+            raise TelemetryError(f"{spec.name}: {quality.value} sample must not carry a value")
+        return
+    if val is None:
+        if quality == Quality.VALID:
+            raise TelemetryError(f"{spec.name}: VALID sample missing value")
+        return
+    if spec.value_kind in (ValueKind.INT, ValueKind.UINT):
+        if type(val) is not int:
+            raise TelemetryError(f"{spec.name}: expected integer value on decode")
+        if spec.value_kind == ValueKind.UINT and val < 0:
+            raise TelemetryError(f"{spec.name}: unsigned integer cannot be negative")
+        if spec.constraints is not None:
+            try:
+                check_constraints(val, spec.constraints.as_dict())
+            except ValueError as exc:
+                raise TelemetryError(f"{spec.name}: {exc}") from exc
+    elif spec.value_kind == ValueKind.FLOAT:
+        if type(val) is bool or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise TelemetryError(f"{spec.name}: decoded float value must be finite")
+        if spec.constraints is not None:
+            try:
+                check_constraints(val, spec.constraints.as_dict())
+            except ValueError as exc:
+                raise TelemetryError(f"{spec.name}: {exc}") from exc
+
+
+def decode_batch(
+    dictionary: Dictionary,
+    batch: telemetry_pb2.Batch,
+    *,
+    limits: StreamLimits = FILE_LIMITS,
+) -> list[Observation]:
+    """Decode a protobuf Batch into Observation objects, verifying fingerprint and invariants."""
+    _validate_dictionary_limits(dictionary, limits)
     if bytes(batch.dictionary_fingerprint) != dictionary.fingerprint:
         raise TelemetryError("batch dictionary fingerprint mismatch")
+    if len(batch.series) > limits.max_signals:
+        raise TelemetryError(
+            f"batch series count {len(batch.series)} exceeds limit {limits.max_signals}"
+        )
 
     observations: list[Observation] = []
+    seen_signal_ids: set[int] = set()
     for series in batch.series:
         spec = dictionary.by_id(series.signal_id)
+        if spec.id in seen_signal_ids:
+            raise TelemetryError(f"duplicate signal_id {spec.id} in batch")
+        seen_signal_ids.add(spec.id)
         count = int(series.sample_count)
         if count == 0:
             continue
+        if count > limits.max_samples_per_series:
+            raise TelemetryError(
+                f"{spec.name}: sample count {count} exceeds limit {limits.max_samples_per_series}"
+            )
 
         # Reconstruct receipt timestamps.
+        if series.first_received_delta_ms < 0:
+            raise TelemetryError(f"{spec.name}: first_received_delta_ms cannot be negative")
         ts = [int(batch.base_received_ms) + int(series.first_received_delta_ms)]
-        if count >= 2:
+        if count == 1:
+            if series.received_dod_ms:
+                raise TelemetryError("received_dod_ms must be empty for single-sample series")
+        else:
             interval = int(series.first_interval_ms)
+            if interval < 0:
+                raise TelemetryError(f"{spec.name}: receipt timestamps must be non-decreasing")
             ts.append(ts[0] + interval)
             if len(series.received_dod_ms) != count - 2:
                 raise TelemetryError("received_dod_ms count mismatch")
             for dod in series.received_dod_ms:
                 interval += int(dod)
+                if interval < 0:
+                    raise TelemetryError(f"{spec.name}: receipt timestamps must be non-decreasing")
                 ts.append(ts[-1] + interval)
 
         # Reconstruct optional measurement timestamps.
@@ -1228,15 +1582,15 @@ def decode_batch(dictionary: Dictionary, batch: telemetry_pb2.Batch) -> list[Obs
                 present = _unpack_bitset(bytes(series.observed_present_bits), count)
             else:
                 present = [True] * count
+            expected_offsets = sum(1 for flag in present if flag)
+            if len(series.observed_offset_ms) != expected_offsets:
+                raise TelemetryError("observed_offset_ms count does not match present mask")
             offset_iter = iter(series.observed_offset_ms)
             for idx, is_present in enumerate(present):
                 if is_present:
-                    try:
-                        observed_times[idx] = ts[idx] + int(next(offset_iter))
-                    except StopIteration as exc:
-                        raise TelemetryError(
-                            "observed_offset_ms shorter than present mask"
-                        ) from exc
+                    observed_times[idx] = ts[idx] + int(next(offset_iter))
+        elif series.observed_offset_ms or series.observed_present_bits:
+            raise TelemetryError("observed timestamp fields set while has_observed_at is false")
 
         # Reconstruct sequences.
         seqs = [int(series.start_sequence)]
@@ -1251,15 +1605,22 @@ def decode_batch(dictionary: Dictionary, batch: telemetry_pb2.Batch) -> list[Obs
         # Reconstruct qualities.
         q_kind = series.WhichOneof("quality_encoding")
         if q_kind == "uniform_quality":
-            qualities = [_PB_TO_QUALITY[series.uniform_quality]] * count
+            q_enum = _PB_TO_QUALITY.get(series.uniform_quality)
+            if q_enum is None:
+                raise TelemetryError(f"unsupported Quality enum value: {series.uniform_quality}")
+            qualities = [q_enum] * count
         elif q_kind == "quality_runs":
+            if len(series.quality_runs.values) != len(series.quality_runs.run_lengths):
+                raise TelemetryError("quality_runs values/run_lengths length mismatch")
+            _validate_run_lengths(series.quality_runs.run_lengths, count, "quality_runs")
             qualities = []
             for pb_q, run in zip(
                 series.quality_runs.values, series.quality_runs.run_lengths, strict=True
             ):
-                qualities.extend([_PB_TO_QUALITY[pb_q]] * int(run))
-            if len(qualities) != count:
-                raise TelemetryError("quality_runs total length mismatch")
+                q_enum = _PB_TO_QUALITY.get(pb_q)
+                if q_enum is None:
+                    raise TelemetryError(f"unsupported Quality enum value: {pb_q}")
+                qualities.extend([q_enum] * int(run))
         else:
             raise TelemetryError("missing quality_encoding on Series")
 
@@ -1272,22 +1633,39 @@ def decode_batch(dictionary: Dictionary, batch: telemetry_pb2.Batch) -> list[Obs
         value_count = sum(1 for flag in value_present if flag)
         decoded_vals: list[bool | int | float | str] = []
         v_kind = series.WhichOneof("value_encoding")
-        if value_count > 0:
-            if v_kind == "quantized":
+        if value_count == 0:
+            if v_kind is not None:
+                raise TelemetryError("unexpected value_encoding when no samples carry values")
+        else:
+            if spec.value_kind == ValueKind.BOOL:
+                if v_kind != "bool_runs":
+                    raise TelemetryError(f"{spec.name}: expected bool_runs encoding, got {v_kind}")
+                decoded_vals = list(_decode_bool_runs(series.bool_runs, value_count))
+            elif spec.value_kind == ValueKind.STRING:
+                if v_kind != "string_runs":
+                    raise TelemetryError(f"{spec.name}: expected string_runs encoding, got {v_kind}")
+                decoded_vals = list(
+                    _decode_string_runs(series.string_runs, value_count, limits=limits)
+                )
+            elif spec.value_kind in (ValueKind.INT, ValueKind.UINT):
+                if v_kind != "quantized":
+                    raise TelemetryError(f"{spec.name}: expected quantized encoding, got {v_kind}")
                 steps = _decode_quantized_deltas(series.quantized, value_count)
                 decoded_vals = [_dequantize_step(step, spec) for step in steps]
-            elif v_kind == "raw_doubles":
-                decoded_vals = list(_decode_raw_doubles(series.raw_doubles, value_count))
-            elif v_kind == "bool_runs":
-                decoded_vals = list(_decode_bool_runs(series.bool_runs, value_count))
-            elif v_kind == "string_runs":
-                decoded_vals = list(_decode_string_runs(series.string_runs, value_count))
+            elif spec.quantization is not None:
+                if v_kind != "quantized":
+                    raise TelemetryError(f"{spec.name}: expected quantized encoding, got {v_kind}")
+                steps = _decode_quantized_deltas(series.quantized, value_count)
+                decoded_vals = [_dequantize_step(step, spec) for step in steps]
             else:
-                raise TelemetryError("missing value_encoding for value-bearing samples")
+                if v_kind != "raw_doubles":
+                    raise TelemetryError(f"{spec.name}: expected raw_doubles encoding, got {v_kind}")
+                decoded_vals = list(_decode_raw_doubles(series.raw_doubles, value_count))
 
         val_iter = iter(decoded_vals)
         for idx in range(count):
             val = next(val_iter) if value_present[idx] else None
+            _validate_decoded_value(qualities[idx], val, spec)
             observations.append(
                 Observation(
                     name=spec.name,
@@ -1307,9 +1685,66 @@ def decode_batch(dictionary: Dictionary, batch: telemetry_pb2.Batch) -> list[Obs
     return observations
 
 
-def encode_frame_record(frame: telemetry_pb2.Frame, *, compress: bool = True) -> bytes:
+def encode_dictionary_frame(
+    dictionary: Dictionary,
+    *,
+    limits: StreamLimits = EMBEDDED_LIMITS,
+) -> bytes:
+    """Serialize a Dictionary as a single raw protobuf Frame for embedded/streaming transport."""
+    frame = telemetry_pb2.Frame(dictionary=dictionary_to_pb(dictionary, limits=limits))
     raw = frame.SerializeToString()
+    if len(raw) > limits.max_frame_bytes:
+        raise TelemetryError(
+            f"dictionary frame size {len(raw)} exceeds limit {limits.max_frame_bytes}"
+        )
+    return raw
+
+
+def encode_batch_frame(
+    batch: telemetry_pb2.Batch,
+    *,
+    limits: StreamLimits = EMBEDDED_LIMITS,
+) -> bytes:
+    """Serialize a Batch as a single raw protobuf Frame for embedded/streaming transport."""
+    frame = telemetry_pb2.Frame(batch=batch)
+    raw = frame.SerializeToString()
+    if len(raw) > limits.max_frame_bytes:
+        raise TelemetryError(f"batch frame size {len(raw)} exceeds limit {limits.max_frame_bytes}")
+    return raw
+
+
+def decode_frame(
+    raw: bytes,
+    *,
+    limits: StreamLimits = EMBEDDED_LIMITS,
+) -> telemetry_pb2.Frame:
+    """Parse and validate a single raw protobuf Frame, failing closed on truncation or limits."""
+    if len(raw) > limits.max_frame_bytes:
+        raise TelemetryError(f"frame size {len(raw)} exceeds limit {limits.max_frame_bytes}")
+    frame = telemetry_pb2.Frame()
+    try:
+        consumed = frame.ParseFromString(raw)
+    except DecodeError as exc:
+        raise TelemetryError(f"malformed protobuf Frame: {exc}") from exc
+    if consumed != len(raw):
+        raise TelemetryError(f"protobuf Frame had trailing bytes ({consumed} != {len(raw)})")
+    if frame.WhichOneof("body") not in ("dictionary", "batch"):
+        raise TelemetryError("protobuf Frame missing dictionary or batch body")
+    return frame
+
+
+def encode_frame_record(
+    frame: telemetry_pb2.Frame,
+    *,
+    compress: bool = True,
+    limits: StreamLimits = FILE_LIMITS,
+) -> bytes:
+    raw = frame.SerializeToString()
+    if len(raw) > limits.max_frame_bytes:
+        raise TelemetryError(f"frame size {len(raw)} exceeds limit {limits.max_frame_bytes}")
     if compress:
+        if not limits.allow_compression:
+            raise TelemetryError("compression is disabled by active stream limits")
         payload = zlib.compress(raw, level=6)
         flags = FLAG_ZLIB
     else:
@@ -1318,7 +1753,25 @@ def encode_frame_record(frame: telemetry_pb2.Frame, *, compress: bool = True) ->
     return struct.pack(">BI", flags, len(payload)) + payload
 
 
-def decode_frame_records(stream: BinaryIO) -> list[telemetry_pb2.Frame]:
+def _decompress_bounded(payload: bytes, max_bytes: int) -> bytes:
+    decompressor = zlib.decompressobj()
+    try:
+        raw = decompressor.decompress(payload, max_bytes + 1)
+        if len(raw) > max_bytes or decompressor.unconsumed_tail:
+            raise TelemetryError(f"decompressed frame exceeds limit {max_bytes} bytes")
+        tail = decompressor.flush(max_bytes - len(raw) + 1)
+        if not decompressor.eof or len(raw) + len(tail) > max_bytes:
+            raise TelemetryError(f"decompressed frame exceeds limit {max_bytes} bytes")
+        return raw + tail
+    except zlib.error as exc:
+        raise TelemetryError(f"corrupt zlib frame payload: {exc}") from exc
+
+
+def decode_frame_records(
+    stream: BinaryIO,
+    *,
+    limits: StreamLimits = FILE_LIMITS,
+) -> list[telemetry_pb2.Frame]:
     magic = stream.read(4)
     if magic != VTS_MAGIC:
         raise TelemetryError(f"invalid VTS magic: {magic!r}")
@@ -1330,18 +1783,22 @@ def decode_frame_records(stream: BinaryIO) -> list[telemetry_pb2.Frame]:
         if len(header) != 5:
             raise TelemetryError("truncated VTS frame header")
         flags, length = struct.unpack(">BI", header)
+        if length > limits.max_frame_bytes:
+            raise TelemetryError(
+                f"VTS frame payload length {length} exceeds limit {limits.max_frame_bytes}"
+            )
         payload = stream.read(length)
         if len(payload) != length:
             raise TelemetryError("truncated VTS frame payload")
         if flags == FLAG_RAW:
             raw = payload
         elif flags == FLAG_ZLIB:
-            raw = zlib.decompress(payload)
+            if not limits.allow_compression:
+                raise TelemetryError("compressed VTS frame rejected by active stream limits")
+            raw = _decompress_bounded(payload, limits.max_frame_bytes)
         else:
             raise TelemetryError(f"unsupported VTS frame flags: {flags:#x}")
-        frame = telemetry_pb2.Frame()
-        frame.ParseFromString(raw)
-        frames.append(frame)
+        frames.append(decode_frame(raw, limits=limits))
     return frames
 
 
@@ -1350,42 +1807,49 @@ def write_vts_bytes(
     batches: Sequence[telemetry_pb2.Batch],
     *,
     compress: bool = True,
+    limits: StreamLimits = FILE_LIMITS,
 ) -> bytes:
     out = bytearray(VTS_MAGIC)
-    dict_frame = telemetry_pb2.Frame(dictionary=dictionary_to_pb(dictionary))
-    out.extend(encode_frame_record(dict_frame, compress=compress))
+    dict_frame = telemetry_pb2.Frame(dictionary=dictionary_to_pb(dictionary, limits=limits))
+    out.extend(encode_frame_record(dict_frame, compress=compress, limits=limits))
     for batch in batches:
         batch_frame = telemetry_pb2.Frame(batch=batch)
-        out.extend(encode_frame_record(batch_frame, compress=compress))
+        out.extend(encode_frame_record(batch_frame, compress=compress, limits=limits))
     return bytes(out)
 
 
-def read_vts_bytes(data: bytes) -> tuple[Dictionary, list[Observation]]:
-    frames = decode_frame_records(io.BytesIO(data))
+def read_vts_bytes(
+    data: bytes,
+    *,
+    limits: StreamLimits = FILE_LIMITS,
+) -> tuple[Dictionary, list[Observation]]:
+    frames = decode_frame_records(io.BytesIO(data), limits=limits)
     if not frames or frames[0].WhichOneof("body") != "dictionary":
         raise TelemetryError("VTS stream must begin with a Dictionary frame")
-    dictionary = dictionary_from_pb(frames[0].dictionary)
+    dictionary = dictionary_from_pb(frames[0].dictionary, limits=limits)
     observations: list[Observation] = []
     for frame in frames[1:]:
         body = frame.WhichOneof("body")
         if body == "batch":
-            observations.extend(decode_batch(dictionary, frame.batch))
+            observations.extend(decode_batch(dictionary, frame.batch, limits=limits))
         elif body == "dictionary":
-            dictionary = dictionary_from_pb(frame.dictionary)
+            dictionary = dictionary_from_pb(frame.dictionary, limits=limits)
     return dictionary, observations
 
 
 def write_zip_bytes(
     dictionary: Dictionary,
     batches: Sequence[telemetry_pb2.Batch],
+    *,
+    limits: StreamLimits = FILE_LIMITS,
 ) -> bytes:
     # Store raw VTS frames inside ZIP_DEFLATED so deflate sees the full session without double compression.
-    vts_raw = write_vts_bytes(dictionary, batches, compress=False)
+    vts_raw = write_vts_bytes(dictionary, batches, compress=False, limits=limits)
     sample_count = sum(series.sample_count for batch in batches for series in batch.series)
     start_ms: int | None = None
     end_ms: int | None = None
     for batch in batches:
-        for obs in decode_batch(dictionary, batch):
+        for obs in decode_batch(dictionary, batch, limits=limits):
             start_ms = obs.received_at_ms if start_ms is None else min(start_ms, obs.received_at_ms)
             end_ms = obs.received_at_ms if end_ms is None else max(end_ms, obs.received_at_ms)
 
@@ -1413,17 +1877,27 @@ def write_zip_bytes(
     return buf.getvalue()
 
 
-def read_zip_bytes(data: bytes) -> tuple[Dictionary, list[Observation]]:
-    with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
-        if "session.vts" not in zf.namelist():
-            raise TelemetryError("ZIP archive missing session.vts")
-        dictionary, observations = read_vts_bytes(zf.read("session.vts"))
-        if "manifest.json" in zf.namelist():
-            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-            expected_fp = manifest.get("dictionary_fingerprint")
-            if expected_fp and expected_fp != dictionary.fingerprint.hex():
-                raise TelemetryError("ZIP manifest fingerprint mismatch")
-        return dictionary, observations
+def read_zip_bytes(
+    data: bytes,
+    *,
+    limits: StreamLimits = FILE_LIMITS,
+) -> tuple[Dictionary, list[Observation]]:
+    try:
+        with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+            if "session.vts" not in zf.namelist():
+                raise TelemetryError("ZIP archive missing session.vts")
+            dictionary, observations = read_vts_bytes(zf.read("session.vts"), limits=limits)
+            if "manifest.json" in zf.namelist():
+                try:
+                    manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise TelemetryError(f"corrupt ZIP manifest.json: {exc}") from exc
+                expected_fp = manifest.get("dictionary_fingerprint")
+                if expected_fp and expected_fp != dictionary.fingerprint.hex():
+                    raise TelemetryError("ZIP manifest fingerprint mismatch")
+            return dictionary, observations
+    except (zipfile.BadZipFile, zlib.error) as exc:
+        raise TelemetryError(f"corrupt ZIP telemetry archive: {exc}") from exc
 
 
 def write_telemetry(

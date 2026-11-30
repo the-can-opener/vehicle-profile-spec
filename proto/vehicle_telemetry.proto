@@ -47,10 +47,14 @@ enum Quality {
   QUALITY_UNAVAILABLE = 4;
 }
 
-// Fixed-point affine grid: canonical_value = origin + step_index * scale.
+// Fixed-point decimal affine grid. origin and scale are integers:
+//   canonical_value = (origin + step_index * scale) * 10^exponent
+// scale MUST be strictly positive (> 0).
+// exponent MUST be in [-18, 18].
 message Quantization {
-  double origin = 1;
-  double scale = 2;
+  sint64 origin = 1;
+  sint64 scale = 2;
+  sint32 exponent = 3;
 }
 
 // Numeric domain bounds in canonical units (narrowing catalog limits).
