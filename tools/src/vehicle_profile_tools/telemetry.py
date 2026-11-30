@@ -723,9 +723,7 @@ def build_dictionary(
                     else None
                 )
                 quant = (
-                    Quantization.from_decimal(merged_min or 0, step)
-                    if step is not None
-                    else None
+                    Quantization.from_decimal(merged_min or 0, step) if step is not None else None
                 )
                 max_age_ms = int((read.get("policy") or {}).get("max_age_ms") or 0)
 
@@ -907,9 +905,7 @@ def _infer_value_kind(value: Any) -> ValueKind:
 
 def _check_str_limit(label: str, value: str, limits: StreamLimits) -> None:
     if len(value.encode("utf-8")) > limits.max_string_bytes:
-        raise TelemetryError(
-            f"{label} exceeds max string length ({limits.max_string_bytes} bytes)"
-        )
+        raise TelemetryError(f"{label} exceeds max string length ({limits.max_string_bytes} bytes)")
 
 
 def _validate_dictionary_limits(dictionary: Dictionary, limits: StreamLimits) -> None:
@@ -1643,7 +1639,9 @@ def decode_batch(
                 decoded_vals = list(_decode_bool_runs(series.bool_runs, value_count))
             elif spec.value_kind == ValueKind.STRING:
                 if v_kind != "string_runs":
-                    raise TelemetryError(f"{spec.name}: expected string_runs encoding, got {v_kind}")
+                    raise TelemetryError(
+                        f"{spec.name}: expected string_runs encoding, got {v_kind}"
+                    )
                 decoded_vals = list(
                     _decode_string_runs(series.string_runs, value_count, limits=limits)
                 )
@@ -1659,7 +1657,9 @@ def decode_batch(
                 decoded_vals = [_dequantize_step(step, spec) for step in steps]
             else:
                 if v_kind != "raw_doubles":
-                    raise TelemetryError(f"{spec.name}: expected raw_doubles encoding, got {v_kind}")
+                    raise TelemetryError(
+                        f"{spec.name}: expected raw_doubles encoding, got {v_kind}"
+                    )
                 decoded_vals = list(_decode_raw_doubles(series.raw_doubles, value_count))
 
         val_iter = iter(decoded_vals)

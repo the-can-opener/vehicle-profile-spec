@@ -543,15 +543,15 @@ def test_golden_vectors_cross_language_compatibility():
     assert dict_frame.WhichOneof("body") == "dictionary"
     decoded_dict = dictionary_from_pb(dict_frame.dictionary, limits=EMBEDDED_LIMITS)
     assert decoded_dict.fingerprint.hex() == GOLDEN_FINGERPRINT_HEX
-    assert encode_dictionary_frame(decoded_dict, limits=EMBEDDED_LIMITS).hex() == GOLDEN_DICT_FRAME_HEX
+    assert (
+        encode_dictionary_frame(decoded_dict, limits=EMBEDDED_LIMITS).hex() == GOLDEN_DICT_FRAME_HEX
+    )
 
     batch_frame = decode_frame(bytes.fromhex(GOLDEN_BATCH_FRAME_HEX), limits=EMBEDDED_LIMITS)
     assert batch_frame.WhichOneof("body") == "batch"
     decoded_obs = decode_batch(decoded_dict, batch_frame.batch, limits=EMBEDDED_LIMITS)
     assert len(decoded_obs) == 10
-    by_name = {
-        (o.name, o.sequence): (o.value, o.quality, o.observed_at_ms) for o in decoded_obs
-    }
+    by_name = {(o.name, o.sequence): (o.value, o.quality, o.observed_at_ms) for o in decoded_obs}
     t0 = 1_764_151_200_000
     assert by_name[("Vehicle.Speed", 1)] == (50.0, Quality.VALID, t0 - 5)
     assert by_name[("Vehicle.Speed", 2)] == (50.05, Quality.VALID, t0 + 95)
@@ -561,8 +561,16 @@ def test_golden_vectors_cross_language_compatibility():
     assert by_name[("Vehicle.Chassis.Brake.PedalPosition", 2)] == (25, Quality.VALID, None)
     assert by_name[("Vehicle.Cabin.IsCentralLockEngaged", 1)] == (False, Quality.VALID, None)
     assert by_name[("Vehicle.Cabin.IsCentralLockEngaged", 2)] == (True, Quality.VALID, None)
-    assert by_name[("Vehicle.CurrentLocation.GNSSReceiver.FixType", 1)] == ("3D", Quality.VALID, None)
-    assert by_name[("Vehicle.CurrentLocation.GNSSReceiver.FixType", 2)] == (None, Quality.UNAVAILABLE, None)
+    assert by_name[("Vehicle.CurrentLocation.GNSSReceiver.FixType", 1)] == (
+        "3D",
+        Quality.VALID,
+        None,
+    )
+    assert by_name[("Vehicle.CurrentLocation.GNSSReceiver.FixType", 2)] == (
+        None,
+        Quality.UNAVAILABLE,
+        None,
+    )
 
     reencoded = encode_batch_frame(
         encode_batch(decoded_dict, decoded_obs, limits=EMBEDDED_LIMITS),
@@ -649,9 +657,7 @@ def test_fixed_point_quantization_snaps_without_constraints_step():
     )
     with pytest.raises(TelemetryError, match="above max"):
         encode_batch(dictionary, [above])
-    downgraded = decode_batch(
-        dictionary, encode_batch(dictionary, [above], downgrade_invalid=True)
-    )
+    downgraded = decode_batch(dictionary, encode_batch(dictionary, [above], downgrade_invalid=True))
     assert downgraded[0].quality == Quality.INVALID
     assert downgraded[0].value is None
 
@@ -660,15 +666,49 @@ def test_int_uint_roundtrip_and_overflow_rejection():
     dictionary = Dictionary(
         vehicle_id="veh-int",
         signals=(
-            SignalSpec(id=1, name="Vehicle.Powertrain.Transmission.CurrentGear", value_kind=ValueKind.INT, source="can0:1"),
-            SignalSpec(id=2, name="Vehicle.Chassis.Brake.PedalPosition", value_kind=ValueKind.UINT, source="can0:2"),
+            SignalSpec(
+                id=1,
+                name="Vehicle.Powertrain.Transmission.CurrentGear",
+                value_kind=ValueKind.INT,
+                source="can0:1",
+            ),
+            SignalSpec(
+                id=2,
+                name="Vehicle.Chassis.Brake.PedalPosition",
+                value_kind=ValueKind.UINT,
+                source="can0:2",
+            ),
         ),
     )
     obs = [
-        Observation(name="Vehicle.Powertrain.Transmission.CurrentGear", received_at_ms=1000, value=-2, source="can0:1", sequence=1),
-        Observation(name="Vehicle.Powertrain.Transmission.CurrentGear", received_at_ms=1100, value=6, source="can0:1", sequence=2),
-        Observation(name="Vehicle.Chassis.Brake.PedalPosition", received_at_ms=1000, value=0, source="can0:2", sequence=1),
-        Observation(name="Vehicle.Chassis.Brake.PedalPosition", received_at_ms=1100, value=100, source="can0:2", sequence=2),
+        Observation(
+            name="Vehicle.Powertrain.Transmission.CurrentGear",
+            received_at_ms=1000,
+            value=-2,
+            source="can0:1",
+            sequence=1,
+        ),
+        Observation(
+            name="Vehicle.Powertrain.Transmission.CurrentGear",
+            received_at_ms=1100,
+            value=6,
+            source="can0:1",
+            sequence=2,
+        ),
+        Observation(
+            name="Vehicle.Chassis.Brake.PedalPosition",
+            received_at_ms=1000,
+            value=0,
+            source="can0:2",
+            sequence=1,
+        ),
+        Observation(
+            name="Vehicle.Chassis.Brake.PedalPosition",
+            received_at_ms=1100,
+            value=100,
+            source="can0:2",
+            sequence=2,
+        ),
     ]
     decoded = decode_batch(dictionary, encode_batch(dictionary, obs))
     assert [o.value for o in decoded] == [-2, 6, 0, 100]
@@ -676,12 +716,26 @@ def test_int_uint_roundtrip_and_overflow_rejection():
     with pytest.raises(TelemetryError, match="negative"):
         encode_batch(
             dictionary,
-            [Observation(name="Vehicle.Chassis.Brake.PedalPosition", received_at_ms=1000, value=-1, source="can0:2")],
+            [
+                Observation(
+                    name="Vehicle.Chassis.Brake.PedalPosition",
+                    received_at_ms=1000,
+                    value=-1,
+                    source="can0:2",
+                )
+            ],
         )
     with pytest.raises(TelemetryError, match="sint64"):
         encode_batch(
             dictionary,
-            [Observation(name="Vehicle.Chassis.Brake.PedalPosition", received_at_ms=1000, value=(1 << 63), source="can0:2")],
+            [
+                Observation(
+                    name="Vehicle.Chassis.Brake.PedalPosition",
+                    received_at_ms=1000,
+                    value=(1 << 63),
+                    source="can0:2",
+                )
+            ],
         )
 
 
@@ -701,12 +755,16 @@ def test_fail_closed_corrupt_containers_and_frames():
     bomb = zlib.compress(b"A" * 64 * 1024)
     tiny_limits = StreamLimits(max_frame_bytes=1024, allow_compression=True)
     with pytest.raises(TelemetryError, match="exceeds limit"):
-        read_vts_bytes(VTS_MAGIC + struct.pack(">BI", FLAG_ZLIB, len(bomb)) + bomb, limits=tiny_limits)
+        read_vts_bytes(
+            VTS_MAGIC + struct.pack(">BI", FLAG_ZLIB, len(bomb)) + bomb, limits=tiny_limits
+        )
 
     # Compressed frame rejected under EMBEDDED_LIMITS (allow_compression=False).
     d = Dictionary(
         vehicle_id="v",
-        signals=(SignalSpec(id=1, name="Vehicle.Speed", value_kind=ValueKind.FLOAT, source="can0:1"),),
+        signals=(
+            SignalSpec(id=1, name="Vehicle.Speed", value_kind=ValueKind.FLOAT, source="can0:1"),
+        ),
     )
     vts_z = write_vts_bytes(d, [], compress=True)
     with pytest.raises(TelemetryError, match="rejected by active stream limits"):
@@ -886,4 +944,3 @@ def test_embedded_raw_frame_limits():
 
     with pytest.raises(TelemetryError, match="exceeds limit"):
         encode_batch(d, obs, limits=StreamLimits(max_samples_per_series=5))
-
