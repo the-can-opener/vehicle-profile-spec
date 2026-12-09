@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Define a normative **20 ms** default pause between consecutive `request` steps when no intervening `wait_ms` step is declared (`docs/document.md`, `docs/migration.md`, `codec.DEFAULT_INTER_REQUEST_MS` / `codec.step_wait_schedule`). Explicit `wait_ms` steps override the default rather than stacking; `endpoint.timeout_ms` and `repeat.interval_ms` remain orthogonal. Consumers (`prometheus`, `fleet-firmware`, and other format 2 runtimes) should enforce this default when executing expanded step lists.
 - Add an optional compressed protobuf telemetry schema (`proto/vehicle_telemetry.proto`, `vehicle.telemetry.v1`) with dictionary fingerprinting, delta-of-delta timestamps, quantized integer deltas, RLE runs, optional emit-on-change heartbeat, crash-safe `.vts` framing (raw or per-frame `zlib`), and whole-session `.zip` archives.
 - Add `vprofile telemetry` (`pack`, `unpack`, `inspect`, `to-vbo`) and a valid-signals-only GPS-anchored ZOH converter to Racelogic `.vbo` (`docs/telemetry.md`, `docs/vbo-export.md`).
 

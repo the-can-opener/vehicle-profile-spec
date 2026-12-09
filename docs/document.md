@@ -400,7 +400,9 @@ Distinguish extended CAN IDs (`id_format`) from ISO-TP extended addressing (`add
 | `request` with `expect` | Send on the resolved endpoint, wait for a response on its `rx`, and match it |
 | `request` without `expect` | Send only; no response wait |
 | `call: <sequence>` | Run that sequence's steps. Its `endpoint`, when set, selects the tx/rx pair |
-| `wait_ms` | Pause |
+| `wait_ms` | Pause for the declared number of milliseconds |
+
+Between consecutive `request` steps (including requests expanded from `call` sequences), when no intervening `wait_ms` step is declared, the runtime MUST wait **20 ms** from the start of one request transmission to the start of the next. An explicit `wait_ms` step overrides this default rather than stacking an additional 20 ms (`wait_ms: 0` requests back-to-back transmission with no default gap). `endpoint.timeout_ms` (reply wait when `expect` is present) and `repeat.interval_ms` (keepalive period) are orthogonal to this default.
 
 Transport adapters are outside this standard. Bindings specify acquisition and request/response semantics without prescribing a firmware interface.
 

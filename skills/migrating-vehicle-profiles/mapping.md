@@ -9,7 +9,7 @@
 - request_id/response_id become tx/rx on a raw CAN endpoint; request-only endpoints omit rx/timeout. response_ids ranges stay `{range: [lo, hi]}`. `extended`, `fd` and `addressing` carry over; addresses become hex bytes.
 - can.buses.N becomes channel canN with its bitrate (integer or auto), data_bitrate and fd; a bus that is used but not declared becomes `{protocol: can, configuration: runtime}`. Every declared bus and endpoint is converted, used or not.
 - Inline send objects receive a generated request-only endpoint on channel canN with any declared fd.
-- A DBC binds to the single bus its monitored messages use, else can0; a monitor on another bus becomes an inline frame binding. Step delay_ms becomes a wait_ms step. Per-step/per-query timeout_ms and `batch` have no format 2 form: timeouts stay unmapped, batch is noted as runtime policy.
+- A DBC binds to the single bus its monitored messages use, else can0; a monitor on another bus becomes an inline frame binding. Declared step delay_ms becomes a wait_ms step (format 2 runtimes apply a 20 ms default between consecutive request frames when no wait_ms intervenes). Per-step/per-query timeout_ms and `batch` have no format 2 form: timeouts stay unmapped, batch is noted as runtime policy.
 - Shared endpoint-free sequences can be converted after their dependencies.
 - Declare --framing raw, isotp or isotp-single-frame for request/response migration. No framing is guessed. The last mode validates/removes request PCI and adjusts DBC response offsets for the raw one-byte header.
 - Use --responder ENDPOINT=HEX when response IDs are a range, and --steering-side left|right for physical door names.

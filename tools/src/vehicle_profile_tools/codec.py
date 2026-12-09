@@ -147,6 +147,37 @@ def decode(data, decoder):
     return raw * decoder.get("scale", 1) + decoder.get("offset", 0)
 
 
+DEFAULT_INTER_REQUEST_MS = 20
+
+
+def step_wait_schedule(steps: list[dict[str, Any]]) -> list[int]:
+    """Return the pre-step wait in ms for each expanded step.
+
+    Consecutive `request` steps without an intervening `wait_ms` step wait
+    DEFAULT_INTER_REQUEST_MS (20 ms) from the previous request start. An
+    explicit `wait_ms` step supplies its declared pause and suppresses the
+    implicit 20 ms gap before the next request.
+    """
+    waits: list[int] = []
+    prev_was_request = False
+    explicit_wait_seen = False
+    for step in steps:
+        if "wait_ms" in step:
+            waits.append(int(step["wait_ms"]))
+            explicit_wait_seen = True
+            prev_was_request = False
+        elif "request" in step:
+            if prev_was_request and not explicit_wait_seen:
+                waits.append(DEFAULT_INTER_REQUEST_MS)
+            else:
+                waits.append(0)
+            prev_was_request = True
+            explicit_wait_seen = False
+        else:
+            waits.append(0)
+    return waits
+
+
 def prepare_write(document, path, target, catalog=None):
     """Validate a target and return expanded, encoded steps without transmitting.
 

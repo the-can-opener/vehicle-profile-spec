@@ -122,3 +122,23 @@ def test_numeric_case_canonicalization():
     assert (
         prepare_write(doc, "X", 22.0, {"X": {"datatype": "float"}})["steps"][0]["request"] == "01"
     )
+
+
+def test_default_inter_request_wait_schedule():
+    from vehicle_profile_tools.codec import DEFAULT_INTER_REQUEST_MS, prepare_write, step_wait_schedule
+
+    assert DEFAULT_INTER_REQUEST_MS == 20
+    # Two back-to-back requests without wait_ms default to 20 ms before the second request.
+    assert step_wait_schedule([{"request": "01"}, {"request": "02"}]) == [0, 20]
+    # Explicit wait_ms overrides the 20 ms default rather than stacking.
+    assert step_wait_schedule([{"request": "01"}, {"wait_ms": 50}, {"request": "02"}]) == [0, 50, 0]
+    # Explicit wait_ms: 0 requests back-to-back transmission with no default gap.
+    assert step_wait_schedule([{"request": "01"}, {"wait_ms": 0}, {"request": "02"}]) == [0, 0, 0]
+    # Expanded calls without intervening wait_ms also receive the 20 ms default.
+    doc = {
+        "endpoints": {"e": {"protocol": "can", "tx": "100", "id_format": "standard"}},
+        "sequences": {"s": {"steps": [{"request": "01"}, {"request": "02"}]}},
+        "properties": {"X": {"write": {"endpoint": "e", "steps": [{"call": "s"}, {"request": "03"}]}}},
+    }
+    prepared = prepare_write(doc, "X", True, {"X": {"datatype": "boolean", "type": "actuator"}})
+    assert step_wait_schedule(prepared["steps"]) == [0, 20, 20]
