@@ -5,12 +5,12 @@ version: 2.0.0
 name: Universal OBD illustrative bindings
 vss: '6.1'
 channels:
-  vehicle:
+  can0:
     protocol: can
     configuration: runtime
 endpoints:
   engine:
-    channel: vehicle
+    channel: can0
     protocol: isotp
     tx: 7E0
     rx:
@@ -47,6 +47,126 @@ properties:
           bytes: 2
           type: uint
           scale: 0.25
+  Vehicle.Powertrain.CombustionEngine.EngineCoolant.Temperature:
+    aliases:
+    - ECT
+    read:
+      query:
+        endpoint: engine
+        request: 01 05
+        response:
+          prefix: 41 05
+          min_data_bytes: 1
+        decode:
+          byte: 0
+          bytes: 1
+          type: uint
+          offset: -40
+  Vehicle.Powertrain.CombustionEngine.MAP:
+    aliases:
+    - MAP
+    read:
+      query:
+        endpoint: engine
+        request: 01 0B
+        response:
+          prefix: 41 0B
+          min_data_bytes: 1
+        decode:
+          byte: 0
+          bytes: 1
+          type: uint
+  Vehicle.Powertrain.CombustionEngine.MAF:
+    aliases:
+    - MAF
+    read:
+      query:
+        endpoint: engine
+        request: 01 10
+        response:
+          prefix: 41 10
+          min_data_bytes: 2
+        decode:
+          byte: 0
+          bytes: 2
+          type: uint
+          scale: 0.01
+  Vehicle.Powertrain.CombustionEngine.TPS:
+    aliases:
+    - TPS
+    read:
+      query:
+        endpoint: engine
+        request: 01 11
+        response:
+          prefix: 41 11
+          min_data_bytes: 1
+        decode:
+          byte: 0
+          bytes: 1
+          type: uint
+          scale: 0.39215686274509803
+  Vehicle.Powertrain.FuelSystem.RelativeLevel:
+    aliases:
+    - FUEL_LEVEL
+    read:
+      query:
+        endpoint: engine
+        request: 01 2F
+        response:
+          prefix: 41 2F
+          min_data_bytes: 1
+        decode:
+          byte: 0
+          bytes: 1
+          type: uint
+          scale: 0.39215686274509803
+  Vehicle.Powertrain.CombustionEngine.EngineOil.Temperature:
+    aliases:
+    - OIL_TEMP
+    read:
+      query:
+        endpoint: engine
+        request: 01 5C
+        response:
+          prefix: 41 5C
+          min_data_bytes: 1
+        decode:
+          byte: 0
+          bytes: 1
+          type: uint
+          offset: -40
+  Vehicle.Exterior.AirTemperature:
+    aliases:
+    - AMBIENT_TEMP
+    - OUTSIDE_TEMP
+    read:
+      query:
+        endpoint: engine
+        request: 01 46
+        response:
+          prefix: 41 46
+          min_data_bytes: 1
+        decode:
+          byte: 0
+          bytes: 1
+          type: uint
+          offset: -40
+  Vehicle.TraveledDistance:
+    aliases:
+    - ODOMETER
+    read:
+      query:
+        endpoint: engine
+        request: 01 A6
+        response:
+          prefix: 41 A6
+          min_data_bytes: 4
+        decode:
+          byte: 0
+          bytes: 4
+          type: uint
+          scale: 100
   Vehicle.VehicleIdentification.VIN:
     aliases:
     - VIN
@@ -61,13 +181,300 @@ properties:
           byte: 0
           bytes: 17
           type: ascii
+  Vehicle.OBD.EngineLoad:
+    aliases:
+    - ENGINE_LOAD
+    read:
+      query:
+        endpoint: engine
+        request: 01 04
+        response:
+          prefix: 41 04
+          min_data_bytes: 1
+        decode:
+          byte: 0
+          bytes: 1
+          type: uint
+          scale: 0.39215686274509803
+  Vehicle.OBD.ShortTermFuelTrim1:
+    aliases:
+    - STFT_B1
+    read:
+      query:
+        endpoint: engine
+        request: 01 06
+        response:
+          prefix: 41 06
+          min_data_bytes: 1
+        decode:
+          byte: 0
+          bytes: 1
+          type: uint
+          scale: 0.78125
+          offset: -100
+  Vehicle.OBD.LongTermFuelTrim1:
+    aliases:
+    - LTFT_B1
+    read:
+      query:
+        endpoint: engine
+        request: 01 07
+        response:
+          prefix: 41 07
+          min_data_bytes: 1
+        decode:
+          byte: 0
+          bytes: 1
+          type: uint
+          scale: 0.78125
+          offset: -100
+  Vehicle.OBD.ShortTermFuelTrim2:
+    aliases:
+    - STFT_B2
+    read:
+      query:
+        endpoint: engine
+        request: 01 08
+        response:
+          prefix: 41 08
+          min_data_bytes: 1
+        decode:
+          byte: 0
+          bytes: 1
+          type: uint
+          scale: 0.78125
+          offset: -100
+  Vehicle.OBD.LongTermFuelTrim2:
+    aliases:
+    - LTFT_B2
+    read:
+      query:
+        endpoint: engine
+        request: 01 09
+        response:
+          prefix: 41 09
+          min_data_bytes: 1
+        decode:
+          byte: 0
+          bytes: 1
+          type: uint
+          scale: 0.78125
+          offset: -100
+  Vehicle.OBD.FuelPressure:
+    aliases:
+    - FUEL_PRESSURE
+    read:
+      query:
+        endpoint: engine
+        request: 01 0A
+        response:
+          prefix: 41 0A
+          min_data_bytes: 1
+        decode:
+          byte: 0
+          bytes: 1
+          type: uint
+          scale: 3
+  Vehicle.OBD.TimingAdvance:
+    aliases:
+    - TIMING_ADVANCE
+    read:
+      query:
+        endpoint: engine
+        request: 01 0E
+        response:
+          prefix: 41 0E
+          min_data_bytes: 1
+        decode:
+          byte: 0
+          bytes: 1
+          type: uint
+          scale: 0.5
+          offset: -64
+  Vehicle.OBD.IntakeTemp:
+    aliases:
+    - IAT
+    read:
+      query:
+        endpoint: engine
+        request: 01 0F
+        response:
+          prefix: 41 0F
+          min_data_bytes: 1
+        decode:
+          byte: 0
+          bytes: 1
+          type: uint
+          offset: -40
+  Vehicle.OBD.RunTime:
+    aliases:
+    - RUNTIME
+    read:
+      query:
+        endpoint: engine
+        request: 01 1F
+        response:
+          prefix: 41 1F
+          min_data_bytes: 2
+        decode:
+          byte: 0
+          bytes: 2
+          type: uint
+  Vehicle.OBD.DistanceWithMIL:
+    read:
+      query:
+        endpoint: engine
+        request: 01 21
+        response:
+          prefix: 41 21
+          min_data_bytes: 2
+        decode:
+          byte: 0
+          bytes: 2
+          type: uint
+  Vehicle.OBD.DistanceSinceDTCClear:
+    aliases:
+    - DIST_SINCE_CLEAR
+    read:
+      query:
+        endpoint: engine
+        request: 01 31
+        response:
+          prefix: 41 31
+          min_data_bytes: 2
+        decode:
+          byte: 0
+          bytes: 2
+          type: uint
+  Vehicle.OBD.BarometricPressure:
+    aliases:
+    - BARO
+    read:
+      query:
+        endpoint: engine
+        request: 01 33
+        response:
+          prefix: 41 33
+          min_data_bytes: 1
+        decode:
+          byte: 0
+          bytes: 1
+          type: uint
+  Vehicle.OBD.ControlModuleVoltage:
+    aliases:
+    - MODULE_VOLTAGE
+    read:
+      query:
+        endpoint: engine
+        request: 01 42
+        response:
+          prefix: 41 42
+          min_data_bytes: 2
+        decode:
+          byte: 0
+          bytes: 2
+          type: uint
+          scale: 0.001
+  Vehicle.OBD.FuelRate:
+    aliases:
+    - FUEL_RATE
+    read:
+      query:
+        endpoint: engine
+        request: 01 5E
+        response:
+          prefix: 41 5E
+          min_data_bytes: 2
+        decode:
+          byte: 0
+          bytes: 2
+          type: uint
+          scale: 0.05
+  Vehicle.OBD.Status.IsMILOn:
+    aliases:
+    - MIL_STATUS
+    read:
+      query:
+        endpoint: engine
+        request: 01 01
+        response:
+          prefix: 41 01
+          min_data_bytes: 4
+        decode:
+          start_bit: 0
+          bits: 1
+          bit_order: msb0
+          type: uint
+          enum:
+            "0": false
+            "1": true
 queries:
   SUPPORTED_PIDS_01_20:
-    description: Supported mode 01 PID bitmap.
+    description: Bitmap of mode 01 PIDs 01 through 20 supported by the engine controller.
     endpoint: engine
     request: 01 00
     response:
       prefix: 41 00
+      min_data_bytes: 4
+    decode:
+      byte: 0
+      bytes: 4
+      type: hex
+    datatype: string
+  SUPPORTED_PIDS_21_40:
+    description: Bitmap of mode 01 PIDs 21 through 40 supported by the engine controller.
+    endpoint: engine
+    request: 01 20
+    response:
+      prefix: 41 20
+      min_data_bytes: 4
+    decode:
+      byte: 0
+      bytes: 4
+      type: hex
+    datatype: string
+  SUPPORTED_PIDS_41_60:
+    description: Bitmap of mode 01 PIDs 41 through 60 supported by the engine controller.
+    endpoint: engine
+    request: 01 40
+    response:
+      prefix: 41 40
+      min_data_bytes: 4
+    decode:
+      byte: 0
+      bytes: 4
+      type: hex
+    datatype: string
+  SUPPORTED_PIDS_61_80:
+    description: Bitmap of mode 01 PIDs 61 through 80 supported by the engine controller.
+    endpoint: engine
+    request: 01 60
+    response:
+      prefix: 41 60
+      min_data_bytes: 4
+    decode:
+      byte: 0
+      bytes: 4
+      type: hex
+    datatype: string
+  SUPPORTED_PIDS_81_A0:
+    description: Bitmap of mode 01 PIDs 81 through A0 supported by the engine controller.
+    endpoint: engine
+    request: 01 80
+    response:
+      prefix: 41 80
+      min_data_bytes: 4
+    decode:
+      byte: 0
+      bytes: 4
+      type: hex
+    datatype: string
+  SUPPORTED_PIDS_A1_C0:
+    description: Bitmap of mode 01 PIDs A1 through C0 supported by the engine controller.
+    endpoint: engine
+    request: 01 A0
+    response:
+      prefix: 41 A0
       min_data_bytes: 4
     decode:
       byte: 0

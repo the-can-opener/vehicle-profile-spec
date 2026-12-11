@@ -22,3 +22,17 @@ cases:
   - 41 00 00 00 00 01
   expect:
     value: '00000001'
+- label: Fuel level
+  kind: query
+  path: Vehicle.Powertrain.FuelSystem.RelativeLevel
+  responses:
+  - 41 2F FF
+  expect:
+    value: 100
+- label: Engine load
+  kind: query
+  path: Vehicle.OBD.EngineLoad
+  responses:
+  - 41 04 00
+  expect:
+    value: 0
