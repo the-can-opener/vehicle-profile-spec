@@ -684,6 +684,47 @@ def _query_source_label(binding: dict[str, Any]) -> str:
     return f"query:{binding['endpoint']}"
 
 
+def _read_decode(read: dict[str, Any]) -> dict[str, Any] | None:
+    for key in ("signal", "query"):
+        binding = read.get(key)
+        if isinstance(binding, dict) and isinstance(binding.get("decode"), dict):
+            return binding["decode"]
+    return None
+
+
+def _type_quantization(
+    value_kind: ValueKind,
+    read: dict[str, Any],
+    *,
+    step: float | None,
+    origin: float | int | None,
+) -> Quantization | None:
+    """Assign a quantization grid from an explicit step, else from the value type.
+
+    Integer types use a unit grid. Float values decoded from a scaled integer
+    CAN/query field use that field's offset and |scale|.
+    """
+    if step is not None:
+        return Quantization.from_decimal(origin or 0, step)
+    if value_kind in (ValueKind.INT, ValueKind.UINT):
+        return Quantization.from_decimal(origin or 0, 1)
+    if value_kind != ValueKind.FLOAT:
+        return None
+    decode = _read_decode(read)
+    if decode is None:
+        return None
+    decode_type = decode.get("type")
+    if decode_type not in (None, "int", "uint"):
+        return None
+    scale = decode.get("scale", 1)
+    offset = decode.get("offset", 0)
+    try:
+        magnitude = abs(scale if isinstance(scale, Decimal) else Decimal(str(scale)))
+        return Quantization.from_decimal(offset, magnitude)
+    except (InvalidOperation, TelemetryError, TypeError, ValueError):
+        return None
+
+
 def build_dictionary(
     vehicle_id: str,
     *,
@@ -708,6 +749,9 @@ def build_dictionary(
             if dtype.endswith("[]"):
                 continue
             vkind = _datatype_to_value_kind(dtype)
+            # Text stays available for live snapshots. Trip dictionaries store bools and numbers.
+            if vkind == ValueKind.STRING:
+                continue
             unit = entry.get("unit", "")
             limits = numeric_limits(entry)
 
@@ -722,9 +766,7 @@ def build_dictionary(
                     if (merged_min is not None or merged_max is not None or step is not None)
                     else None
                 )
-                quant = (
-                    Quantization.from_decimal(merged_min or 0, step) if step is not None else None
-                )
+                quant = _type_quantization(vkind, read, step=step, origin=merged_min)
                 max_age_ms = int((read.get("policy") or {}).get("max_age_ms") or 0)
 
                 if "signal" in read:
@@ -781,7 +823,7 @@ def build_dictionary(
             if "outputs" in query:
                 for out_name, out_spec in sorted(query["outputs"].items()):
                     dtype = out_spec.get("datatype", "")
-                    if dtype.endswith("[]"):
+                    if dtype.endswith("[]") or dtype == "string":
                         continue
                     signals.append(
                         SignalSpec(
@@ -796,7 +838,11 @@ def build_dictionary(
                         )
                     )
                     next_id += 1
-            elif "datatype" in query and not query["datatype"].endswith("[]"):
+            elif (
+                "datatype" in query
+                and not query["datatype"].endswith("[]")
+                and query["datatype"] != "string"
+            ):
                 signals.append(
                     SignalSpec(
                         id=next_id,
@@ -872,7 +918,15 @@ def infer_dictionary(
                 constraints = Constraints(min=limits.get("min"), max=limits.get("max"))
         else:
             vkind = _infer_value_kind(obs.value)
-        quant = _HOST_DEFAULT_QUANTIZATION.get(obs.name) if vkind == ValueKind.FLOAT else None
+        if vkind in (ValueKind.INT, ValueKind.UINT):
+            quant = Quantization.from_decimal(
+                constraints.min if constraints is not None and constraints.min is not None else 0,
+                1,
+            )
+        elif vkind == ValueKind.FLOAT:
+            quant = _HOST_DEFAULT_QUANTIZATION.get(obs.name)
+        else:
+            quant = None
         seen[key] = SignalSpec(
             id=next_id,
             name=obs.name,

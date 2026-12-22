@@ -58,11 +58,41 @@ def test_build_dictionary_from_profile_and_host_sensors():
     names = {s.name for s in dictionary.signals}
     assert "Vehicle.Speed" in names
     assert "Vehicle.Powertrain.CombustionEngine.Speed" in names
-    assert "SUPPORTED_PIDS_01_20" in names
+    assert "SUPPORTED_PIDS_01_20" not in names
     assert "Vehicle.CurrentLocation.Latitude" in names
     assert "Vehicle.Acceleration.Longitudinal" in names
     assert "Vehicle.AngularVelocity.Yaw" in names
     assert len(dictionary.fingerprint) == 32
+    rpm = next(s for s in dictionary.signals if s.name == "Vehicle.Powertrain.CombustionEngine.Speed")
+    assert rpm.value_kind == ValueKind.FLOAT
+    assert rpm.quantization == Quantization.from_decimal(0, 0.25)
+    speed = next(s for s in dictionary.signals if s.name == "Vehicle.Speed" and s.source.startswith("query:"))
+    assert speed.quantization == Quantization.from_decimal(0, 1)
+
+
+def test_profile_float_decode_quantizes_and_delta_encodes_steering():
+    doc = resolve([ROOT / "examples/nissan-versa"])
+    dictionary = build_dictionary("veh-steer", document=doc)
+    steering = next(s for s in dictionary.signals if s.name == "Vehicle.Chassis.SteeringWheel.Angle")
+    assert steering.value_kind == ValueKind.FLOAT
+    assert steering.quantization == Quantization.from_decimal(0, 0.1)
+
+    observations = [
+        Observation(
+            name=steering.name,
+            received_at_ms=1_764_151_200_000 + i * 100,
+            value=-12.3 + i * 0.1,
+            source=steering.source,
+            sequence=i + 1,
+        )
+        for i in range(5)
+    ]
+    batch = encode_batch(dictionary, observations)
+    series = next(s for s in batch.series if s.signal_id == steering.id)
+    assert series.WhichOneof("value_encoding") == "quantized"
+    assert list(series.quantized.step_deltas) == [1, 1, 1, 1]
+    decoded = decode_batch(dictionary, batch)
+    assert [round(o.value, 1) for o in decoded] == [-12.3, -12.2, -12.1, -12.0, -11.9]
 
 
 def test_roundtrip_quantized_profile_and_host_gps_imu():
